@@ -2,7 +2,6 @@ import os
 import re
 import json
 import math
-import time
 import wave
 import base64
 import random
@@ -12,7 +11,7 @@ from io import BytesIO
 import numpy as np
 import requests
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont
 
 # ================= CONFIG =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -23,7 +22,7 @@ CF_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 MODE = os.environ.get("VIDEO_MODE", "short").strip().lower()
 if os.path.exists("command.txt"):
     cmd_txt = open("command.txt", "r", encoding="utf-8").read().strip().lower()
-    if "long" in cmd_txt and not os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    if "long" in cmd_txt and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
         MODE = "long"
 
 IS_SHORT = (MODE != "long")
@@ -48,23 +47,19 @@ def save_wav(path, samples):
         wf.writeframes(pcm.tobytes())
 
 def generate_sfx_assets():
-    # 1. Tick sound
     t = np.linspace(0, 0.08, int(SR * 0.08), False)
     tick = np.sin(2 * np.pi * 1100 * t) * np.exp(-t * 55) * 0.55
     save_wav("assets/sfx/tick.wav", tick)
 
-    # 2. Ding (reveal chime)
     t = np.linspace(0, 0.7, int(SR * 0.7), False)
     ding = (np.sin(2 * np.pi * 880 * t) + 0.5 * np.sin(2 * np.pi * 1318.5 * t)) * np.exp(-t * 5.5) * 0.45
     save_wav("assets/sfx/ding.wav", ding)
 
-    # 3. Pop (options & emoji pop)
     t = np.linspace(0, 0.11, int(SR * 0.11), False)
     freq = np.linspace(380, 920, len(t))
     pop = np.sin(2 * np.pi * np.cumsum(freq) / SR) * np.exp(-t * 32) * 0.6
     save_wav("assets/sfx/pop.wav", pop)
 
-    # 4. Whoosh (slide transition)
     t = np.linspace(0, 0.35, int(SR * 0.35), False)
     noise = np.random.normal(0, 1, len(t))
     env = np.sin(np.pi * t / 0.35) ** 2
@@ -72,16 +67,14 @@ def generate_sfx_assets():
     whoosh = np.convolve(noise, kernel, mode="same") * env * 0.5
     save_wav("assets/sfx/whoosh.wav", whoosh)
 
-    # 5. Boom (twist / level impossible)
     t = np.linspace(0, 0.8, int(SR * 0.8), False)
     f_boom = 130 * np.exp(-t * 3.5) + 38
     boom = np.tanh(np.sin(2 * np.pi * np.cumsum(f_boom) / SR) * 2.2) * np.exp(-t * 3.2) * 0.65
     save_wav("assets/sfx/boom.wav", boom)
 
-    # 6. Background energetic/mystery loop (16s seamless)
     dur = 16.0
     t = np.linspace(0, dur, int(SR * dur), False)
-    notes = [110.0, 110.0, 130.81, 146.83]  # A2, A2, C3, D3
+    notes = [110.0, 110.0, 130.81, 146.83]
     bg = np.zeros_like(t)
     beat_len = 0.5
     total_beats = int(dur / beat_len)
@@ -114,6 +107,34 @@ def save_used_topics(topics):
         json.dump(topics[-150:], f, indent=2)
 
 # ================= 3. GEMINI AI BRAIN =================
+def get_ranked_gemini_models():
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY empty hai! GitHub Secrets check karo.")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    r = requests.get(url, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"Gemini ListModels Error {r.status_code}: {r.text}")
+
+    models = r.json().get("models", [])
+    bad_words = ("tts", "image", "audio", "live", "robotics", "computer", "embedding", "aqa", "vision")
+    valid = [
+        m["name"] for m in models
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+        and "gemini" in m.get("name", "").lower()
+        and not any(b in m.get("name", "").lower() for b in bad_words)
+    ]
+    print("Available Gemini models:", valid)
+
+    priority = ["gemini-3", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "flash", "gemini"]
+    ranked = []
+    for pref in priority:
+        for name in valid:
+            if pref in name.lower() and name not in ranked:
+                ranked.append(name)
+    if not ranked:
+        raise RuntimeError(f"Koi valid Gemini text model nahi mila: {valid}")
+    return ranked
+
 def generate_quiz_plan(used_topics):
     num_rounds = 3 if IS_SHORT else 12
     used_str = ", ".join(used_topics[-25:]) if used_topics else "None"
@@ -149,16 +170,30 @@ Return STRICT JSON matching this exact schema:
   "outro_line": "Comment your score out of {num_rounds} below!"
 }}
 """
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.95, "responseMimeType": "application/json"}
-    }
-    resp = requests.post(url, json=payload, timeout=90)
-    resp.raise_for_status()
-    raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    raw = re.sub(r"^```json\s*|\s*```$", "", raw.strip())
-    return json.loads(raw)
+    candidates = get_ranked_gemini_models()
+    last_err = None
+    for model_name in candidates:
+        print("Trying Gemini model:", model_name)
+        url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.95, "responseMimeType": "application/json"}
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=90)
+            if not resp.ok:
+                last_err = f"{model_name} -> {resp.status_code}: {resp.text[:300]}"
+                print("Skipping model:", last_err)
+                continue
+            raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            raw = re.sub(r"^```json\s*|\s*```$", "", raw.strip())
+            print("SUCCESS using model:", model_name)
+            return json.loads(raw)
+        except Exception as e:
+            last_err = f"{model_name} -> {e}"
+            print("Skipping model due to exception:", last_err)
+
+    raise RuntimeError(f"Saare Gemini models fail ho gaye! Last error: {last_err}")
 
 # ================= 4. VISUALS & EMOJI FETCHERS =================
 def fetch_twemoji(emoji_char):
@@ -186,7 +221,6 @@ def make_gradient_bg(w, h):
     return Image.fromarray(arr, "RGB")
 
 def generate_scene_image(prompt_text, pixabay_query, out_path):
-    # 1. Try Cloudflare Workers AI (Flux-1-Schnell)
     if CF_ACCOUNT_ID and CF_API_TOKEN:
         try:
             url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
@@ -201,10 +235,11 @@ def generate_scene_image(prompt_text, pixabay_query, out_path):
                     img = Image.open(BytesIO(r.content)).convert("RGB")
                 img.save(out_path)
                 return
+            else:
+                print(f"Cloudflare status {r.status_code}: {r.text[:200]}")
         except Exception as e:
             print("Cloudflare fallback triggered:", e)
 
-    # 2. Fallback: Pixabay High-Res Image
     if PIXABAY_API_KEY:
         try:
             r = requests.get(
@@ -221,7 +256,6 @@ def generate_scene_image(prompt_text, pixabay_query, out_path):
         except Exception as e:
             print("Pixabay fallback triggered:", e)
 
-    # 3. Last Resort: Sleek Procedural Gradient
     make_gradient_bg(1024, 1024).save(out_path)
 
 # ================= 5. EDGE-TTS WITH WORD TIMESTAMPS =================
@@ -257,7 +291,7 @@ def create_voice(text, out_mp3, out_pcm):
         words = [(w, i * step, (i + 1) * step) for i, w in enumerate(raw_words)]
     return pcm, dur, words
 
-# ================= 6. PRO VIDEO RENDERER (ZOOM + SHAKE + EMOJI + CAPTIONS) =================
+# ================= 6. PRO VIDEO RENDERER =================
 def wrap_text(draw, text, font, max_w):
     lines, cur = [], []
     for word in text.split():
@@ -285,19 +319,22 @@ def fit_cover(img, target_w, target_h):
 def draw_rounded_box(draw, xy, radius, fill, outline=None, width=4):
     draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
-def render_segment(idx, rdata, sfx_bank):
+def render_segment(idx, rdata, sfx_bank, extra_outro=None):
     print(f"Rendering Round {idx + 1}: {rdata['level']}...")
     img_path = f"work/scene_{idx}.png"
     generate_scene_image(rdata["image_prompt"], rdata.get("pixabay_query", "mystery"), img_path)
     scene_raw = Image.open(img_path).convert("RGB")
     emoji_img = fetch_twemoji(rdata.get("emoji", "🤯"))
 
-    # Voice parts: setup -> 5s countdown -> reveal
+    reveal_text = rdata["spoken_reveal"]
+    if extra_outro:
+        reveal_text = f"{reveal_text} {extra_outro}"
+
     pcm_setup, dur_setup, words_setup = create_voice(
         rdata["spoken_setup"], f"work/s_{idx}.mp3", f"work/s_{idx}.pcm"
     )
     pcm_rev, dur_rev, words_rev = create_voice(
-        rdata["spoken_reveal"], f"work/r_{idx}.mp3", f"work/r_{idx}.pcm"
+        reveal_text, f"work/r_{idx}.mp3", f"work/r_{idx}.pcm"
     )
 
     think_dur = 5.0
@@ -305,7 +342,6 @@ def render_segment(idx, rdata, sfx_bank):
     total_samples = int(total_dur * SR)
     total_frames = int(total_dur * FPS)
 
-    # Mix Audio on Sample Timeline
     mix = np.zeros(total_samples, dtype=np.float32)
     def add_sfx(wav, start_s, gain=1.0):
         s = int(start_s * SR)
@@ -318,16 +354,13 @@ def render_segment(idx, rdata, sfx_bank):
     if rdata.get("is_intense"):
         add_sfx(sfx_bank["boom"], 0.15, 0.75)
 
-    # Options pop at 60% of setup
     t_opts = dur_setup * 0.55
     add_sfx(sfx_bank["pop"], t_opts, 0.7)
 
-    # 5-second countdown ticks
     t_think_start = dur_setup + 0.15
     for sec in range(5):
         add_sfx(sfx_bank["tick"], t_think_start + sec * 1.0, 0.85)
 
-    # Emoji pop & reveal chime
     t_reveal = t_think_start + think_dur
     add_sfx(sfx_bank["ding"], t_reveal, 0.9)
     add_sfx(sfx_bank["pop"], t_reveal + 0.1, 0.7)
@@ -336,16 +369,12 @@ def render_segment(idx, rdata, sfx_bank):
     seg_wav = f"work/seg_audio_{idx}.wav"
     save_wav(seg_wav, np.tanh(mix))
 
-    # Combined word timings for captions
     all_words = words_setup + [(w, s + t_reveal + 0.2, e + t_reveal + 0.2) for (w, s, e) in words_rev]
 
-    # Precompute base scene frame (bigger for smooth zoom without edge artifacts)
     base_bg = fit_cover(scene_raw, int(W * 1.25), int(H * 1.25))
-    # Darken slightly for crisp UI readability
     dark_overlay = Image.new("RGBA", base_bg.size, (0, 0, 0, 95))
     base_bg = Image.alpha_composite(base_bg.convert("RGBA"), dark_overlay).convert("RGB")
 
-    # Fonts
     f_badge = ImageFont.truetype(FONT_PATH, 44 if IS_SHORT else 36)
     f_title = ImageFont.truetype(FONT_PATH, 54 if IS_SHORT else 46)
     f_opt = ImageFont.truetype(FONT_PATH, 42 if IS_SHORT else 36)
@@ -368,12 +397,10 @@ def render_segment(idx, rdata, sfx_bank):
         t = f_num / FPS
         prog = t / total_dur
 
-        # Smooth Zoom In or Zoom Out
         z = (1.0 + 0.16 * prog) if zoom_in else (1.16 - 0.16 * prog)
         cw, ch = int(W * 1.25 / z), int(H * 1.25 / z)
         cx, cy = base_bg.width // 2, base_bg.height // 2
 
-        # Slide-in during first 0.25s + Shake on reveal/intense
         slide_x = int((1.0 - min(1.0, t / 0.25)) ** 2 * W * 0.35)
         shake_x, shake_y = 0, 0
         if (0 <= t - t_reveal <= 0.25) or (rdata.get("is_intense") and t <= 0.35):
@@ -392,21 +419,18 @@ def render_segment(idx, rdata, sfx_bank):
             shifted.paste(frame, (slide_x, 0))
             frame = shifted
 
-        # White flash right at reveal
         if 0 <= t - t_reveal <= 0.12:
             alpha = int(160 * (1.0 - (t - t_reveal) / 0.12))
             frame = Image.alpha_composite(frame, Image.new("RGBA", (W, H), (255, 255, 255, alpha)))
 
         draw = ImageDraw.Draw(frame)
 
-        # Top Level Badge
         badge_col = (220, 38, 38, 235) if rdata.get("is_intense") else (37, 99, 235, 235)
         bx = W // 2
         by = 110 if IS_SHORT else 70
         draw_rounded_box(draw, [bx - 240, by - 36, bx + 240, by + 36], 24, badge_col, outline=(255, 255, 255, 220), width=3)
         draw.text((bx, by), rdata["level"], font=f_badge, fill=(255, 255, 255), anchor="mm")
 
-        # Question Box
         qy = 250 if IS_SHORT else 180
         q_lines = wrap_text(draw, rdata["hook_question"], f_title, W - 140)
         box_h = len(q_lines) * 65 + 44
@@ -414,7 +438,6 @@ def render_segment(idx, rdata, sfx_bank):
         for li, line in enumerate(q_lines):
             draw.text((W // 2, qy + 52 + li * 62), line, font=f_title, fill=(255, 255, 255), anchor="mm")
 
-        # Animated Option Cards (Pop in at t_opts)
         if t >= t_opts:
             opt_start_y = (qy + box_h + 70) if IS_SHORT else (qy + box_h + 45)
             card_h = 105 if IS_SHORT else 82
@@ -434,7 +457,6 @@ def render_segment(idx, rdata, sfx_bank):
                 draw_rounded_box(draw, [90, oy, W - 90, oy + card_h], 22, bg_c, outline=out_c, width=4)
                 draw.text((135, oy + card_h // 2), opt_text, font=f_opt, fill=(255, 255, 255), anchor="lm")
 
-        # 5-Second Countdown Bar
         if t_think_start <= t < t_reveal:
             rem = max(0.0, 1.0 - (t - t_think_start) / think_dur)
             bar_y = H - 360 if IS_SHORT else H - 180
@@ -443,10 +465,9 @@ def render_segment(idx, rdata, sfx_bank):
             fill_col = (34, 197, 94, 255) if rem > 0.5 else ((250, 204, 21, 255) if rem > 0.25 else (239, 68, 68, 255))
             if int(bar_w * rem) > 20:
                 draw_rounded_box(draw, [114, bar_y + 4, 114 + int((bar_w - 8) * rem), bar_y + 34], 15, fill_col)
-            sec_left = math.ceil((t_reveal - t))
-            draw.text((W // 2, bar_y - 38), f"⏳ {sec_left}", font=f_title, fill=(250, 204, 21), anchor="mm")
+            sec_left = math.ceil(t_reveal - t)
+            draw.text((W // 2, bar_y - 38), f"TIME: {sec_left}s", font=f_title, fill=(250, 204, 21), anchor="mm")
 
-        # Popping Twemoji Reaction on Reveal
         if emoji_img is not None and t >= t_reveal:
             ep = min(1.0, (t - t_reveal) / 0.25)
             scale = 1.0 + 0.35 * math.sin(ep * math.pi)
@@ -456,7 +477,6 @@ def render_segment(idx, rdata, sfx_bank):
             ey = (H - 440) if IS_SHORT else (H - 250)
             frame.paste(e_res, (ex, ey), e_res)
 
-        # Synced Word-by-Word Kinetic Captions
         active_word = None
         for w_txt, ws, we in all_words:
             if ws <= t <= we + 0.08:
@@ -484,12 +504,13 @@ def main():
     print("Generated Title:", plan["title"])
 
     seg_files = []
-    for i, rdata in enumerate(plan["rounds"]):
-        seg_mp4 = render_segment(i, rdata, sfx_bank)
+    rounds = plan["rounds"]
+    for i, rdata in enumerate(rounds):
+        extra_outro = plan.get("outro_line") if (i == len(rounds) - 1) else None
+        seg_mp4 = render_segment(i, rdata, sfx_bank, extra_outro=extra_outro)
         seg_files.append(seg_mp4)
         used.append(rdata["hook_question"])
 
-    # Concatenate all segments cleanly
     with open("work/concat.txt", "w") as cf:
         for sf in seg_files:
             cf.write(f"file '{os.path.abspath(sf)}'\n")
@@ -497,7 +518,6 @@ def main():
     raw_video = "work/raw_concat.mp4"
     subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/concat.txt", "-c", "copy", raw_video], check=True)
 
-    # Mix subtle looping background music with voice/SFX
     final_video = "output/final_video.mp4"
     subprocess.run([
         "ffmpeg", "-y",
@@ -508,7 +528,6 @@ def main():
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", final_video
     ], check=True)
 
-    # Save YouTube Metadata
     with open("output/metadata.json", "w", encoding="utf-8") as mf:
         json.dump({
             "title": plan["title"],
