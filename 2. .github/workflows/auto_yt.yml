@@ -1,37 +1,44 @@
-name: 24/7 Autonomous YouTube Agent
+name: Autonomous General Agent
 
 on:
+  push:
+    paths:
+      - 'command.txt'
   schedule:
-    - cron: '0 */8 * * *' # Har 8 ghante baad khud chalega (rozana 3 videos)
-  workflow_dispatch:      # Manual button se bhi abhi chala sakte hain
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  produce-video:
+  agent-run:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Run Saved Setup If Exists
+        run: |
+          if [ -f "setup.sh" ]; then bash setup.sh; fi
 
-      - name: Setup Python
+      - name: Setup Python & Base Tools
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Libraries
-        run: pip install openai requests edge-tts duckduckgo-search
+      - name: Install Agent Core Libraries
+        run: pip install openai duckduckgo-search requests edge-tts
 
-      - name: Run Autonomous Agent
+      - name: Execute Autonomous Agent
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python bot.py
 
-      - name: Save Generated Video & Title
-        uses: actions/upload-artifact@v4
-        with:
-          name: ready-to-upload-short
-          path: |
-            final_video.mp4
-            metadata.json
+      - name: Permanently Save Agent Work & Memory
+        run: |
+          git config user.name "Autonomous Agent"
+          git config user.email "agent@github.com"
+          git add .
+          git commit -m "Agent updated files/memory" || exit 0
+          git push
