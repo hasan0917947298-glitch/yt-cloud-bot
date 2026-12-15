@@ -1,2 +1,1 @@
-Salam bhai! Pehle server par ffmpeg install kar lo (aur setup.sh mein bhi save kar lena), aur mujhe aaj ki 3 badi world news search karke Roman Urdu mein report do.
-Salam bhai! Pehle server par ffmpeg install kar lo (aur setup.sh mein bhi save kar lena), aur mujhe aaj ki 3 badi world news search karke Roman Urdu mein report do.
+hi
