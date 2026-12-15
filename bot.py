@@ -1,95 +1,141 @@
 import os
 import json
-import asyncio
 import subprocess
-import requests
 from duckduckgo_search import DDGS
 from openai import OpenAI
-import edge_tts
 
-# Exact Model: deepseek/deepseek-v4.1-flash-1214:free
 client = OpenAI(
     base_url="https://openrouter.ai",
     api_key=os.environ.get("OPENROUTER_API_KEY"),
 )
 MODEL_NAME = "deepseek/deepseek-v4.1-flash-1214:free"
 
-def research_topic(niche="Dark Psychology & Human Behavior"):
-    print(f"Researching trending topics in: {niche}")
-    results = DDGS().text(f"interesting psychological facts {niche} 2026", max_results=5)
-    return "\n".join([r['body'] for r in results])
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_bash",
+            "description": "Linux terminal command chalayein (software install karna, scripts run karna, files manage karna).",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Repository mein koi bhi file banayein ya update karein (scripts, setup.sh, schedules, memory).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["filename", "content"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Repository ki kisi bhi file ko padhein.",
+            "parameters": {
+                "type": "object",
+                "properties": {"filename": {"type": "string"}},
+                "required": ["filename"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Internet par taza news, data, ya maloomat search karein.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }
+        }
+    }
+]
 
-def generate_video_plan(research_data):
-    print("DeepSeek V4.1 Flash (1214) script aur 5 scenes ka plan bana raha hai...")
-    prompt = f"""
-    You are an elite faceless English YouTube Shorts creator. Based on this research:
-    {research_data}
+def execute_tool(name, args):
+    print(f"[Tool Call] {name} -> {args}")
+    try:
+        if name == "run_bash":
+            res = subprocess.run(args["command"], shell=True, capture_output=True, text=True, timeout=300)
+            return f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        elif name == "write_file":
+            os.makedirs(os.path.dirname(args["filename"]) or ".", exist_ok=True)
+            with open(args["filename"], "w", encoding="utf-8") as f:
+                f.write(args["content"])
+            return f"File '{args['filename']}' save ho gayi."
+        elif name == "read_file":
+            if not os.path.exists(args["filename"]):
+                return "Error: File nahi mili."
+            with open(args["filename"], "r", encoding="utf-8") as f:
+                return f.read()
+        elif name == "web_search":
+            results = DDGS().text(args["query"], max_results=5)
+            return "\n".join([f"- {r['title']}: {r['body']}" for r in results])
+    except Exception as e:
+        return f"Tool Error: {str(e)}"
 
-    Create a viral 45-second English YouTube Short plan. Return ONLY valid JSON in this exact format:
-    {{
-      "title": "Catchy YouTube Title with #Shorts",
-      "description": "Engaging SEO description with hashtags",
-      "scenes": [
-        {{"narration": "Hook sentence 1...", "image_prompt": "Cinematic dark moody photorealistic scene, 8k, dramatic lighting, vertical 9:16"}},
-        {{"narration": "Sentence 2...", "image_prompt": "Cinematic dark moody photorealistic scene, 8k, dramatic lighting, vertical 9:16"}},
-        {{"narration": "Sentence 3...", "image_prompt": "Cinematic dark moody photorealistic scene, 8k, dramatic lighting, vertical 9:16"}},
-        {{"narration": "Sentence 4...", "image_prompt": "Cinematic dark moody photorealistic scene, 8k, dramatic lighting, vertical 9:16"}},
-        {{"narration": "Strong closing sentence...", "image_prompt": "Cinematic dark moody photorealistic scene, 8k, dramatic lighting, vertical 9:16"}}
-      ]
-    }}
+def run_autonomous_agent():
+    if not os.path.exists("command.txt"):
+        print("Koi command.txt nahi mili.")
+        return
+
+    with open("command.txt", "r", encoding="utf-8") as f:
+        user_command = f.read().strip()
+
+    if not user_command:
+        print("command.txt khali hai.")
+        return
+
+    system_prompt = """
+    Tum aik 100% autonomous AI agent ho jo aik Ubuntu Linux cloud server par chal rahe ho.
+    Tumhare dimag mein pehle se koi fixed kaam nahi hai—tumhe user ka hukum (Roman Urdu ya English mein) samajh kar apne tools (run_bash, write_file, read_file, web_search) ke zariye khud har step plan aur execute karna hai.
+    - Agar user kahe koi software install karo (maslan ffmpeg), to abhi run_bash se install karo AUR 'setup.sh' file mein bhi likh do taake agle runs mein khud install hota rahe.
+    - Agar user kahe roz kisi khas waqt (maslan 6:00 PM PKT = 13:00 UTC) par koi kaam karna hai, to '.github/workflows/auto_yt.yml' ka cron schedule update karo aur 'recurring_task.txt' mein apna kaam save karo.
+    - Kaam mukammal karke user ko Roman Urdu mein apni final report do.
     """
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"}
-    )
-    return json.loads(response.choices[0].message.content)
 
-def download_image(prompt, filename):
-    url = f"https://pollinations.ai{requests.utils.quote(prompt)}?width=1080&height=1920&model=flux&nologo=true"
-    res = requests.get(url, timeout=60)
-    with open(filename, "wb") as f:
-        f.write(res.content)
-
-async def make_audio(text, filename):
-    communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural", rate="+5%")
-    await communicate.save(filename)
-
-def get_audio_duration(filename):
-    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", filename]
-    return float(subprocess.check_output(cmd).decode().strip())
-
-def build_scene_clip(img_path, aud_path, out_clip):
-    dur = get_audio_duration(aud_path)
-    frames = int(dur * 30)
-    cmd = [
-        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", aud_path,
-        "-vf", f"scale=1080:1920,zoompan=z='min(zoom+0.001,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920",
-        "-c:v", "libx264", "-t", str(dur), "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", out_clip
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"User ka hukum:\n{user_command}"}
     ]
-    subprocess.run(cmd, check=True)
+
+    for step in range(20):
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=tools
+        )
+        msg = response.choices[0].message
+        messages.append(msg)
+
+        if msg.tool_calls:
+            for tool_call in msg.tool_calls:
+                fn_name = tool_call.function.name
+                fn_args = json.loads(tool_call.function.arguments)
+                result = execute_tool(fn_name, fn_args)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": str(result)[:4000]
+                })
+        else:
+            print("\n=== AGENT REPORT ===\n")
+            print(msg.content)
+            with open("report.txt", "w", encoding="utf-8") as f:
+                f.write(msg.content or "Done.")
+            break
 
 if __name__ == "__main__":
-    data = research_topic()
-    plan = generate_video_plan(data)
-    
-    clip_files = []
-    for i, scene in enumerate(plan["scenes"]):
-        print(f"Scene {i+1} bana raha hoon...")
-        img_f = f"img_{i}.jpg"
-        aud_f = f"aud_{i}.mp3"
-        clip_f = f"clip_{i}.mp4"
-        
-        download_image(scene["image_prompt"], img_f)
-        asyncio.run(make_audio(scene["narration"], aud_f))
-        build_scene_clip(img_f, aud_f, clip_f)
-        clip_files.append(clip_f)
-
-    with open("list.txt", "w") as f:
-        for c in clip_files:
-            f.write(f"file '{c}'\n")
-            
-    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "final_video.mp4"], check=True)
-    with open("metadata.json", "w") as f:
-        json.dump({"title": plan["title"], "description": plan["description"]}, f)
-    print("DONE! Final video aur metadata tayyar hain.")
+    run_autonomous_agent()
