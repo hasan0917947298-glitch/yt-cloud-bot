@@ -1,18 +1,25 @@
-name: Autonomous General Agent
+name: Viral Quiz & Riddle Bot
 
 on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Video format chunein (short ya long)'
+        required: true
+        default: 'short'
+        type: choice
+        options:
+          - short
+          - long
   push:
     paths:
       - 'command.txt'
-  schedule:
-    - cron: '0 13 * * *'
-  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  agent-run:
+  build-video:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -23,33 +30,33 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Permanent Cache for Softwares & Libraries
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.local
-            /usr/local/bin
-          key: agent-env-${{ hashFiles('setup.sh') }}
-          restore-keys: |
-            agent-env-
-
-      - name: Run Saved Setup If New Tool Added
+      - name: Install System Tools (FFmpeg & Fonts)
         run: |
-          if [ -f "setup.sh" ]; then bash setup.sh; fi
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
-      - name: Install Core Agent Libraries
-        run: pip install --user openai duckduckgo-search requests edge-tts
+      - name: Install Python Libraries
+        run: pip install requests edge-tts pillow numpy
 
-      - name: Execute Autonomous Agent
+      - name: Generate Viral Video
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VIDEO_MODE: ${{ github.event.inputs.mode || 'short' }}
         run: python bot.py
 
-      - name: Permanently Save Agent Work & Memory
+      - name: Upload Video for Preview (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-video-${{ github.run_number }}
+          path: output/
+
+      - name: Save Topic Memory (No Repeats)
         run: |
-          git config user.name "Autonomous Agent"
-          git config user.email "agent@https://github.com"
-          git add .
-          git commit -m "Agent updated files/memory" || exit 0
+          git config user.name "YT Cloud Bot"
+          git config user.email "actions@github.com"
+          git add used_topics.json
+          git commit -m "Save used topics memory" || exit 0
           git push
