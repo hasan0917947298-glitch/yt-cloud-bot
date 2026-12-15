@@ -1,0 +1,55 @@
+name: Autonomous General Agent
+
+on:
+  push:
+    paths:
+      - 'command.txt'
+  schedule:
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  agent-run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Permanent Cache for Softwares & Libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.local
+            /usr/local/bin
+          key: agent-env-${{ hashFiles('setup.sh') }}
+          restore-keys: |
+            agent-env-
+
+      - name: Run Saved Setup If New Tool Added
+        run: |
+          if [ -f "setup.sh" ]; then bash setup.sh; fi
+
+      - name: Install Core Agent Libraries
+        run: pip install --user openai duckduckgo-search requests edge-tts
+
+      - name: Execute Autonomous Agent
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python bot.py
+
+      - name: Permanently Save Agent Work & Memory
+        run: |
+          git config user.name "Autonomous Agent"
+          git config user.email "agent@https://github.com"
+          git add .
+          git commit -m "Agent updated files/memory" || exit 0
+          git push
